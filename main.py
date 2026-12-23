@@ -102,7 +102,7 @@ def main():
         d.rectangle([0, sc(i * 16), W, sc(i * 16 + 16)], fill=c)
     # soft glow behind the dog
     for r in range(420, 60, -60):
-        ell(d, 400 - r, 360 - r, 400 + r, 360 + r, (255, 214, 140, 14))
+        ell(d, 400 - r, 360 - r, 400 + r, 360 + r, (255, 214, 140, 6))
     # string lights
     pts = [(x, 46 + 34 * math.sin(x / 1024 * math.pi * 2.2)) for x in range(-20, 1060, 20)]
     line(d, pts, (8, 44, 48), 4)
@@ -119,7 +119,7 @@ def main():
         line(d, [(x, 850), (x - 26, 1024)], WOOD_D, 5)
 
     # ---- body: shirt + apron (behind counter/cup) ----
-    poly(d, [(238, 560), (566, 560), (640, 860), (170, 860)], CREAM)          # shirt
+    poly(d, [(288, 545), (560, 545), (592, 720), (262, 720)], CREAM)          # shirt shoulders
     poly(d, [(292, 596), (516, 596), (578, 880), (232, 880)], APRON)          # apron
     line(d, [(316, 596), (356, 512)], APRON_D, 26)                             # straps
     line(d, [(492, 596), (452, 512)], APRON_D, 26)
@@ -153,13 +153,13 @@ def main():
 
     # ---- focused face, eyes locked down on the cup ----
     # brows angled in concentration
-    line(d, [(252, 300), (356, 332)], INK, 17)
-    line(d, [(556, 300), (462, 332)], INK, 17)
+    line(d, [(258, 294), (352, 320)], INK, 15)
+    line(d, [(550, 294), (466, 320)], INK, 15)
     # eyes: white, dark iris pushed down-right toward the pour
     for cx in (308, 508):
         ell(d, cx - 52, 330, cx + 52, 424, WHITE, outline=INK, width=6)
-        ell(d, cx - 6, 356, cx + 50, 420, INK)
-        ell(d, cx + 22, 364, cx + 40, 384, WHITE)
+        ell(d, cx - 4, 364, cx + 48, 424, INK)
+        ell(d, cx + 24, 372, cx + 40, 390, WHITE)
     # nose with a foam dot on it
     ell(d, 372, 448, 472, 522, INK)
     ell(d, 392, 458, 432, 484, (110, 84, 70))
@@ -168,16 +168,16 @@ def main():
     # mouth: small determined w + tongue tip poking out the side
     arc(d, 356, 500, 424, 562, 20, 160, INK, 8)
     arc(d, 420, 500, 488, 562, 20, 160, INK, 8)
-    poly(d, [(472, 536), (524, 548), (516, 600), (478, 588)], PINK, outline=INK, width=5)
-    line(d, [(498, 552), (496, 588)], (214, 96, 110), 5)
+    ell(d, 466, 530, 528, 606, PINK, outline=INK, width=5)
+    line(d, [(497, 548), (497, 590)], (214, 96, 110), 5)
     # sweat drop of concentration
     poly(d, [(668, 196), (642, 258), (694, 258)], BLUE)
     ell(d, 640, 238, 696, 292, BLUE)
     ell(d, 654, 248, 672, 272, WHITE)
 
     # ---- right arm + paw gripping the pitcher handle ----
-    line(d, [(540, 640), (700, 540)], ORANGE, 86)
-    line(d, [(540, 640), (700, 540)], ORANGE_L, 58)
+    line(d, [(540, 640), (700, 540)], ORANGE_D, 92)
+    line(d, [(540, 640), (700, 540)], ORANGE, 76)
 
     # ---- steel milk pitcher, tilted, spout down-left ----
     arc(d, 806, 392, 962, 580, -72, 96, STEEL_D, 30)                           # handle
@@ -187,11 +187,10 @@ def main():
     ell(d, 712, 356, 896, 424, STEEL_D)                                        # rim
     ell(d, 730, 366, 878, 414, WHITE)                                          # milk surface
     poly(d, [(664, 470), (626, 512), (688, 534)], STEEL, outline=STEEL_D, width=6)  # spout
-    # paw over the handle
-    ell(d, 806, 452, 916, 556, ORANGE, outline=ORANGE_D, width=6)
-    for tx in (836, 866, 894):
-        line(d, [(tx, 470), (tx - 4, 512)], ORANGE_D, 6)
-    ell(d, 820, 516, 902, 560, CREAM)
+    # paw wrapped around the handle
+    ell(d, 848, 444, 952, 562, ORANGE, outline=ORANGE_D, width=6)
+    for tx in (878, 904, 928):
+        line(d, [(tx, 462), (tx - 6, 540)], ORANGE_D, 6)
 
     # ---- milk stream: thin, steady, into the middle of the cup ----
     line(d, [(648, 520), (646, 610), (644, 712)], WHITE, 13)
@@ -202,7 +201,7 @@ def main():
     ell(d, 318, 896, 962, 1006, (238, 226, 204))                               # saucer
     ell(d, 318, 896, 962, 1006, None, outline=(196, 178, 148), width=6)
     ell(d, 392, 916, 888, 986, (222, 206, 178))
-    arc(d, 838, 736, 986, 902, -78, 84, RED, 34)                               # cup handle
+    arc(d, 796, 730, 954, 904, -80, 86, RED, 36)                               # cup handle
     poly(d, [(376, 742), (904, 742), (856, 934), (424, 934)], RED)             # cup body
     ell(d, 424, 884, 856, 964, RED)
     poly(d, [(376, 742), (520, 742), (500, 934), (424, 934)], (222, 84, 84))   # sheen
@@ -210,21 +209,18 @@ def main():
     ell(d, 394, 696, 886, 792, COFFEE)                                         # coffee
     ell(d, 430, 704, 700, 756, COFFEE_D)
     # latte art: a big cream paw print, his own signature
-    ell(d, 566, 722, 716, 786, CREAM)
-    for tx, ty, rx, ry in [(528, 712, 34, 20), (596, 700, 36, 21),
-                           (668, 700, 36, 21), (734, 712, 34, 20)]:
+    ell(d, 554, 720, 728, 788, CREAM)
+    for tx, ty, rx, ry in [(534, 710, 30, 18), (602, 698, 32, 19),
+                           (676, 698, 32, 19), (744, 710, 30, 18)]:
         ell(d, tx - rx, ty - ry, tx + rx, ty + ry, CREAM)
     heart(d, 640, 742, 17, COFFEE)                                             # tiny heart cut into the pad
 
     # left paw steadying the saucer
-    ell(d, 268, 856, 404, 946, ORANGE, outline=ORANGE_D, width=6)
-    for tx in (304, 338, 370):
-        line(d, [(tx, 872), (tx - 2, 910)], ORANGE_D, 6)
-    ell(d, 292, 904, 384, 944, CREAM)
+    ell(d, 272, 856, 406, 946, ORANGE, outline=ORANGE_D, width=6)
+    for tx in (314, 348, 378):
+        line(d, [(tx, 866), (tx - 3, 902)], ORANGE_D, 6)
 
     # ---- steam hearts + beans on the counter ----
-    heart(d, 470, 624, 26, (255, 255, 255, 210))
-    heart(d, 540, 566, 18, (255, 255, 255, 170))
     bean(d, 120, 902, 0.5)
     bean(d, 176, 948, -0.4)
     bean(d, 946, 962, 0.9)
