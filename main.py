@@ -17,8 +17,13 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 # Canvas & rendering configuration
 # ---------------------------------------------------------------------------
 FINAL_SIZE = 1024
-SCALE = 2
-CW = FINAL_SIZE * SCALE  # 2048x2048 working canvas
+SCALE = 1.5
+CW = int(round(FINAL_SIZE * SCALE))  # 1536x1536 working canvas
+
+_RESAMPLE = getattr(Image, "Resampling", Image)
+RESAMPLE_BILINEAR = _RESAMPLE.BILINEAR
+RESAMPLE_BICUBIC = _RESAMPLE.BICUBIC
+RESAMPLE_LANCZOS = _RESAMPLE.LANCZOS
 
 Point = Tuple[float, float]
 RGB = Tuple[int, int, int]
@@ -106,6 +111,14 @@ def rgba(c: RGB, alpha: int) -> RGBA:
 
 def s(v: float) -> float:
     return v * SCALE
+
+
+def sw(v: float) -> int:
+    return max(1, int(round(v * SCALE)))
+
+
+def sr(v: float) -> int:
+    return max(0, int(round(v * SCALE)))
 
 
 def sp(pts: Iterable[Point]) -> list[Point]:
@@ -215,10 +228,11 @@ def heart_poly(
 
 
 def vertical_gradient(w: int, h: int, stops: Sequence[Tuple[float, RGB]]) -> Image.Image:
-    col = Image.new("RGB", (1, h))
+    gh = min(256, max(1, h))
+    col = Image.new("RGB", (1, gh))
     px = col.load()
-    for y in range(h):
-        t = y / max(1, h - 1)
+    for y in range(gh):
+        t = y / max(1, gh - 1)
         for i in range(len(stops) - 1):
             t0, c0 = stops[i]
             t1, c1 = stops[i + 1]
@@ -228,7 +242,7 @@ def vertical_gradient(w: int, h: int, stops: Sequence[Tuple[float, RGB]]) -> Ima
                 break
         else:
             px[0, y] = stops[-1][1]
-    return col.resize((w, h), Image.BILINEAR)
+    return col.resize((int(w), int(h)), RESAMPLE_BILINEAR)
 
 
 def new_layer() -> Image.Image:
@@ -250,11 +264,16 @@ def fill_poly_clipped(
     mask: Image.Image,
     draw_fn,
 ) -> None:
+    bbox = mask.getbbox()
+    if bbox is None:
+        return
     tmp = new_layer()
     draw_fn(tmp, ImageDraw.Draw(tmp, "RGBA"))
-    clipped_a = ImageChops.multiply(tmp.split()[3], mask)
-    tmp.putalpha(clipped_a)
-    composite(base, tmp)
+    patch = tmp.crop(bbox)
+    mask_patch = mask.crop(bbox)
+    clipped_a = ImageChops.multiply(patch.getchannel("A"), mask_patch)
+    patch.putalpha(clipped_a)
+    base.alpha_composite(patch, dest=(bbox[0], bbox[1]))
 
 
 def stroke_closed(
@@ -329,37 +348,44 @@ def add_radial_glow(
     peak_alpha: int,
     power: float = 1.9,
 ) -> None:
-    # Draw on a downscaled buffer and resize with BICUBIC for ultra-smooth glow
-    gw, gh = 256, 256
-    x0 = max(0, int((cx - rx) * gw / FINAL_SIZE))
-    x1 = min(gw, int(math.ceil((cx + rx) * gw / FINAL_SIZE)) + 1)
-    y0 = max(0, int((cy - ry) * gh / FINAL_SIZE))
-    y1 = min(gh, int(math.ceil((cy + ry) * gh / FINAL_SIZE)) + 1)
-    if x1 <= x0 or y1 <= y0:
+    # Build only the glow bounding box on a compact grid and resize into place
+    gw = 96
+    gh = 96
+    sx0 = max(0.0, cx - rx)
+    sx1 = min(float(FINAL_SIZE), cx + rx)
+    sy0 = max(0.0, cy - ry)
+    sy1 = min(float(FINAL_SIZE), cy + ry)
+    dx0 = max(0, int(math.floor(sx0 * SCALE)))
+    dy0 = max(0, int(math.floor(sy0 * SCALE)))
+    dx1 = min(CW, int(math.ceil(sx1 * SCALE)))
+    dy1 = min(CW, int(math.ceil(sy1 * SCALE)))
+    if dx1 <= dx0 or dy1 <= dy0:
         return
     small = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
     px = small.load()
-    for y in range(y0, y1):
-        fy = (y + 0.5) * FINAL_SIZE / gh
+    span_x = max(1e-6, sx1 - sx0)
+    span_y = max(1e-6, sy1 - sy0)
+    for y in range(gh):
+        fy = sy0 + (y + 0.5) / gh * span_y
         dy = (fy - cy) / ry
         dy2 = dy * dy
-        for x in range(x0, x1):
-            fx = (x + 0.5) * FINAL_SIZE / gw
+        for x in range(gw):
+            fx = sx0 + (x + 0.5) / gw * span_x
             dx = (fx - cx) / rx
             r2 = dx * dx + dy2
             if r2 < 1.0:
                 a = int(peak_alpha * ((1.0 - math.sqrt(r2)) ** power))
                 if a > 0:
                     px[x, y] = (color[0], color[1], color[2], a)
-    full = small.resize((CW, CW), Image.BICUBIC)
-    composite(base, full)
+    patch = small.resize((dx1 - dx0, dy1 - dy0), RESAMPLE_BICUBIC)
+    base.alpha_composite(patch, dest=(dx0, dy0))
 
 
-def blur_region(layer: Image.Image, radius_px: float) -> Image.Image:
-    """Blur only the non-empty bounding box for fast, identical results."""
+def composite_blurred(base: Image.Image, layer: Image.Image, radius_px: float) -> None:
+    """Blur only the non-empty bounding box and composite directly into base."""
     bbox = layer.getbbox()
     if bbox is None:
-        return layer
+        return
     r = s(radius_px)
     pad = int(math.ceil(r * 3.0)) + 4
     x0 = max(0, bbox[0] - pad)
@@ -367,9 +393,7 @@ def blur_region(layer: Image.Image, radius_px: float) -> Image.Image:
     x1 = min(CW, bbox[2] + pad)
     y1 = min(CW, bbox[3] + pad)
     patch = layer.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(radius=r))
-    out = new_layer()
-    out.paste(patch, (x0, y0))
-    return out
+    base.alpha_composite(patch, dest=(x0, y0))
 
 
 def soft_shadow(
@@ -377,7 +401,7 @@ def soft_shadow(
 ) -> None:
     layer = new_layer()
     ImageDraw.Draw(layer, "RGBA").polygon(sp(pts), fill=color)
-    composite(base, blur_region(layer, blur_px))
+    composite_blurred(base, layer, blur_px)
 
 
 # ---------------------------------------------------------------------------
@@ -406,27 +430,27 @@ def draw_cafe_background(canvas: Image.Image) -> None:
 
     # Subtle wainscoted wall panels
     for x in range(-20, 1060, 128):
-        d.rectangle(sbox(x, 320, x + 108, 610), outline=(10, 36, 40, 68), width=int(s(3)))
+        d.rectangle(sbox(x, 320, x + 108, 610), outline=(10, 36, 40, 68), width=sw(3))
         d.rectangle(sbox(x + 8, 328, x + 100, 602), fill=(18, 58, 62, 42))
 
     # Left background shelf
-    d.rounded_rectangle(sbox(-10, 378, 178, 396), radius=s(5), fill=rgba(WAINSCOT, 195))
-    d.rounded_rectangle(sbox(-10, 376, 178, 383), radius=s(3), fill=rgba(WAINSCOT_HI, 165))
+    d.rounded_rectangle(sbox(-10, 378, 178, 396), radius=sr(5), fill=rgba(WAINSCOT, 195))
+    d.rounded_rectangle(sbox(-10, 376, 178, 383), radius=sr(3), fill=rgba(WAINSCOT_HI, 165))
     # Cute out-of-focus coffee jar + mug silhouette on left shelf
-    d.rounded_rectangle(sbox(26, 306, 82, 378), radius=s(10), fill=(124, 92, 66, 160))
-    d.rounded_rectangle(sbox(32, 298, 76, 310), radius=s(4), fill=(92, 66, 48, 180))
-    d.rounded_rectangle(sbox(104, 336, 148, 378), radius=s(8), fill=(196, 182, 162, 130))
+    d.rounded_rectangle(sbox(26, 306, 82, 378), radius=sr(10), fill=(124, 92, 66, 160))
+    d.rounded_rectangle(sbox(32, 298, 76, 310), radius=sr(4), fill=(92, 66, 48, 180))
+    d.rounded_rectangle(sbox(104, 336, 148, 378), radius=sr(8), fill=(196, 182, 162, 130))
 
     # Right background chalkboard menu (soft hint, zero unreadable text)
-    d.rounded_rectangle(sbox(762, 176, 982, 392), radius=s(12), fill=(64, 46, 34, 210))
-    d.rounded_rectangle(sbox(774, 188, 970, 380), radius=s(6), fill=(26, 40, 38, 225))
+    d.rounded_rectangle(sbox(762, 176, 982, 392), radius=sr(12), fill=(64, 46, 34, 210))
+    d.rounded_rectangle(sbox(774, 188, 970, 380), radius=sr(6), fill=(26, 40, 38, 225))
     # Soft chalk menu doodles (small cup icon + lines)
-    d.rounded_rectangle(sbox(804, 220, 886, 228), radius=s(4), fill=(240, 226, 198, 90))
-    d.rounded_rectangle(sbox(804, 250, 912, 256), radius=s(3), fill=(240, 226, 198, 65))
-    d.rounded_rectangle(sbox(804, 272, 892, 278), radius=s(3), fill=(240, 226, 198, 55))
-    d.rounded_rectangle(sbox(804, 294, 920, 300), radius=s(3), fill=(240, 226, 198, 55))
-    d.arc(sbox(896, 206, 948, 248), 180, 360, fill=(240, 226, 198, 75), width=int(s(3)))
-    d.ellipse(sbox(836, 322, 910, 356), outline=(240, 226, 198, 55), width=int(s(3)))
+    d.rounded_rectangle(sbox(804, 220, 886, 228), radius=sr(4), fill=(240, 226, 198, 90))
+    d.rounded_rectangle(sbox(804, 250, 912, 256), radius=sr(3), fill=(240, 226, 198, 65))
+    d.rounded_rectangle(sbox(804, 272, 892, 278), radius=sr(3), fill=(240, 226, 198, 55))
+    d.rounded_rectangle(sbox(804, 294, 920, 300), radius=sr(3), fill=(240, 226, 198, 55))
+    d.arc(sbox(896, 206, 948, 248), 180, 360, fill=(240, 226, 198, 75), width=sw(3))
+    d.ellipse(sbox(836, 322, 910, 356), outline=(240, 226, 198, 55), width=sw(3))
 
     # Soft bokeh orbs
     for bx, by, br, ba in [
@@ -439,8 +463,7 @@ def draw_cafe_background(canvas: Image.Image) -> None:
     ]:
         d.ellipse(sbox(bx - br, by - br, bx + br, by + br), fill=(255, 220, 146, ba))
 
-    bg = blur_region(bg, 2.8)
-    composite(canvas, bg)
+    composite_blurred(canvas, bg, 2.8)
 
     # Warm fairy string lights draped across upper wall
     string_pts = quad_bezier((-24, 34), (490, 108), (1048, 26), steps=48)
@@ -467,8 +490,7 @@ def draw_pendant_lamp(
         (cx - w * 2.15, shade_y + h + 320),
     ]
     bd.polygon(sp(cone_pts), fill=(255, 214, 134, 24))
-    beam = blur_region(beam, 18)
-    composite(canvas, beam)
+    composite_blurred(canvas, beam, 18)
 
     # Radial warm halo at the bulb
     add_radial_glow(canvas, cx, shade_y + h + 4, w * 1.45, w * 1.15, (255, 210, 120), 108, 1.9)
@@ -481,15 +503,15 @@ def draw_pendant_lamp(
     # Brass socket cap
     d.rounded_rectangle(
         sbox(cx - w * 0.14, shade_y - h * 0.28, cx + w * 0.14, shade_y + 4),
-        radius=s(6),
+        radius=sr(6),
         fill=rgba(LAMP_BRASS, 255),
         outline=rgba(INK, 255),
-        width=int(s(2.8)),
+        width=sw(2.8),
     )
     d.line(
         sp([(cx - w * 0.05, shade_y - h * 0.22), (cx - w * 0.05, shade_y - 2)]),
         fill=(255, 224, 146, 200),
-        width=int(s(4)),
+        width=sw(4),
     )
 
     # Dome shade
@@ -538,7 +560,7 @@ def draw_pendant_lamp(
         sbox(cx - w * 0.51, shade_y + h - 10, cx + w * 0.51, shade_y + h + 14),
         fill=(255, 224, 152, 255),
         outline=rgba(INK, 255),
-        width=int(s(2.8)),
+        width=sw(2.8),
     )
     d.ellipse(
         sbox(cx - w * 0.18, shade_y + h - 6, cx + w * 0.18, shade_y + h + 22),
@@ -622,10 +644,10 @@ def draw_shiba_body(canvas: Image.Image) -> None:
         # Chin drop shadow cast by Shiba head onto upper bib
         sh = new_layer()
         ImageDraw.Draw(sh, "RGBA").ellipse(sbox(244, 434, 498, 536), fill=(10, 32, 22, 118))
-        composite(t, blur_region(sh, 11))
+        composite_blurred(t, sh, 11)
         # Brass grommets
         for gx, gy in [(292, 526), (456, 526)]:
-            td.ellipse(sbox(gx - 9, gy - 9, gx + 9, gy + 9), fill=rgba(BRASS, 255), outline=rgba(INK, 255), width=int(s(2.4)))
+            td.ellipse(sbox(gx - 9, gy - 9, gx + 9, gy + 9), fill=rgba(BRASS, 255), outline=rgba(INK, 255), width=sw(2.4))
             td.ellipse(sbox(gx - 3.5, gy - 3.5, gx + 3.5, gy + 3.5), fill=rgba(APRON_DARK, 255))
         # Gold topstitching along upper hem and sides
         dashed_open(td, [(256, 532), (492, 532)], rgba(STITCH, 205), 2.8, dash=9, gap=7)
@@ -640,22 +662,22 @@ def draw_shiba_body(canvas: Image.Image) -> None:
     # Crisp cream barista name tag with red-brown paw icon (clear above counter!)
     tag_layer = new_layer()
     td = ImageDraw.Draw(tag_layer, "RGBA")
-    td.rounded_rectangle(sbox(264, 548, 358, 602), radius=s(10), fill=(12, 34, 24, 120))
+    td.rounded_rectangle(sbox(264, 548, 358, 602), radius=sr(10), fill=(12, 34, 24, 120))
     td.rounded_rectangle(
         sbox(260, 542, 354, 596),
-        radius=s(10),
+        radius=sr(10),
         fill=rgba(CERAMIC, 255),
         outline=rgba(INK, 255),
-        width=int(s(3.4)),
+        width=sw(3.4),
     )
-    td.rounded_rectangle(sbox(264, 582, 350, 592), radius=s(4), fill=rgba(CUP_RED, 225))
+    td.rounded_rectangle(sbox(264, 582, 350, 592), radius=sr(4), fill=rgba(CUP_RED, 225))
     # Crisp miniature paw icon on name tag
     px, py = 287, 565
     td.ellipse(sbox(px - 10, py - 5, px + 10, py + 11), fill=rgba(CUP_RED, 255))
     for tx, ty in [(-11, -9), (-4, -14), (4, -14), (11, -9)]:
         td.ellipse(sbox(px + tx - 4.2, py + ty - 5.2, px + tx + 4.2, py + ty + 5.2), fill=rgba(CUP_RED, 255))
-    td.rounded_rectangle(sbox(308, 557, 342, 564), radius=s(3), fill=rgba(INK, 225))
-    td.rounded_rectangle(sbox(308, 570, 334, 576), radius=s(3), fill=rgba(INK_SOFT, 165))
+    td.rounded_rectangle(sbox(308, 557, 342, 564), radius=sr(3), fill=rgba(INK, 225))
+    td.rounded_rectangle(sbox(308, 570, 334, 576), radius=sr(3), fill=rgba(INK_SOFT, 165))
     composite(canvas, tag_layer)
 
 
@@ -757,13 +779,13 @@ def draw_shiba_head(canvas: Image.Image) -> None:
         hi = new_layer()
         hd = ImageDraw.Draw(hi, "RGBA")
         hd.ellipse(sbox(204, 132, 496, 306), fill=rgba(FUR_HI, 155))
-        composite(t, blur_region(hi, 20))
+        composite_blurred(t, hi, 20)
 
         sh = new_layer()
         sd = ImageDraw.Draw(sh, "RGBA")
         sd.ellipse(sbox(442, 240, 650, 502), fill=rgba(FUR_MID, 128))
         sd.ellipse(sbox(130, 390, 630, 520), fill=rgba(FUR_DARK, 75))
-        composite(t, blur_region(sh, 22))
+        composite_blurred(t, sh, 22)
 
         # Classic Shiba cream "urajiro" cheek & muzzle mask
         urajiro_pts = catmull_rom_closed(
@@ -787,32 +809,32 @@ def draw_shiba_head(canvas: Image.Image) -> None:
         )
         uf = new_layer()
         ImageDraw.Draw(uf, "RGBA").polygon(sp(urajiro_pts), fill=rgba(CREAM, 235))
-        composite(t, blur_region(uf, 7))
+        composite_blurred(t, uf, 7)
         td.polygon(sp(urajiro_pts), fill=rgba(CREAM, 255))
 
         # Soft cream lower-jaw shading
         js = new_layer()
         ImageDraw.Draw(js, "RGBA").ellipse(sbox(214, 424, 548, 514), fill=rgba(CREAM_SHADE, 155))
-        composite(t, blur_region(js, 14))
+        composite_blurred(t, js, 14)
 
         # Subtle orange fur stripe down nose bridge into cream
         nb = new_layer()
         ImageDraw.Draw(nb, "RGBA").ellipse(sbox(350, 260, 414, 376), fill=rgba(FUR_BASE, 95))
-        composite(t, blur_region(nb, 14))
+        composite_blurred(t, nb, 14)
 
         # Iconic cream Shiba eyebrow pips (softly blended into forehead fur)
         for ex, ey, ang in [(306, 232, -0.24), (452, 238, 0.24)]:
             ep = ellipse_poly(ex, ey, 24, 13, angle=ang, steps=32)
             eb = new_layer()
             ImageDraw.Draw(eb, "RGBA").polygon(sp(ep), fill=rgba(CREAM, 200))
-            composite(t, blur_region(eb, 6.0))
+            composite_blurred(t, eb, 6.0)
 
         # Soft warm cheek blushes
         bl = new_layer()
         bd = ImageDraw.Draw(bl, "RGBA")
         bd.ellipse(sbox(204, 356, 276, 402), fill=BLUSH)
         bd.ellipse(sbox(488, 362, 560, 408), fill=BLUSH)
-        composite(t, blur_region(bl, 9))
+        composite_blurred(t, bl, 9)
 
     fill_poly_clipped(canvas, hmask, paint_head)
 
@@ -959,9 +981,10 @@ def draw_shiba_head(canvas: Image.Image) -> None:
 # ---------------------------------------------------------------------------
 def draw_counter(canvas: Image.Image) -> None:
     counter_y = 606
+    cy_px = int(round(s(counter_y)))
     wood_grad = vertical_gradient(
         CW,
-        CW - int(s(counter_y)),
+        CW - cy_px,
         [
             (0.0, (108, 62, 32)),
             (0.16, WOOD_MID),
@@ -970,7 +993,7 @@ def draw_counter(canvas: Image.Image) -> None:
             (1.0, WOOD_DARK),
         ],
     ).convert("RGBA")
-    canvas.alpha_composite(wood_grad, dest=(0, int(s(counter_y))))
+    canvas.alpha_composite(wood_grad, dest=(0, cy_px))
 
     wl = new_layer()
     wd = ImageDraw.Draw(wl, "RGBA")
@@ -1140,23 +1163,23 @@ def draw_cup_and_latte_art(canvas: Image.Image) -> None:
             + cubic_bezier((cx - 56, 934), (cx - 94, 898), (cx - 116, 824), (cx - 116, rim_y + 16), 20)[1:]
         )
         hid.polygon(sp(hi_pts), fill=rgba(CUP_RED_HI, 175))
-        composite(t, blur_region(hi, 9))
+        composite_blurred(t, hi, 9)
 
         glint = new_layer()
         gd = ImageDraw.Draw(glint, "RGBA")
         glint_curve = cubic_bezier((cx - 158, rim_y + 52), (cx - 154, 818), (cx - 130, 868), (cx - 108, 892), 20)
         stroke_open(gd, glint_curve, (255, 224, 214, 155), 7.5)
-        composite(t, blur_region(glint, 2.2))
+        composite_blurred(t, glint, 2.2)
 
         # Right side deep curved glaze shadow
         sh = new_layer()
         ImageDraw.Draw(sh, "RGBA").ellipse(sbox(cx + 46, rim_y + 10, cx + 260, 970), fill=rgba(CUP_RED_D, 185))
-        composite(t, blur_region(sh, 20))
+        composite_blurred(t, sh, 20)
 
         # Soft underside base rim shadow
         us = new_layer()
         ImageDraw.Draw(us, "RGBA").ellipse(sbox(cx - 172, 904, cx + 172, 978), fill=(76, 12, 12, 130))
-        composite(t, blur_region(us, 8))
+        composite_blurred(t, us, 8)
 
     fill_poly_clipped(canvas, cmask, paint_cup_body)
     cl = new_layer()
@@ -1189,16 +1212,16 @@ def draw_cup_and_latte_art(canvas: Image.Image) -> None:
         ImageDraw.Draw(crema_ring, "RGBA").ellipse(
             sbox(cx - coffee_rx + 8, rim_y + 2 - coffee_ry + 7, cx + coffee_rx - 8, rim_y + 2 + coffee_ry - 7),
             outline=rgba(COFFEE_CREMA, 200),
-            width=int(s(22)),
+            width=sw(22),
         )
-        composite(t, blur_region(crema_ring, 8))
+        composite_blurred(t, crema_ring, 8)
 
         ds = new_layer()
         ImageDraw.Draw(ds, "RGBA").ellipse(
             sbox(cx - coffee_rx - 10, rim_y - coffee_ry - 26, cx + coffee_rx + 10, rim_y + 18),
             fill=rgba(COFFEE_DARK, 150),
         )
-        composite(t, blur_region(ds, 16))
+        composite_blurred(t, ds, 16)
 
         # -----------------------------------------------------------------
         # HERO LATTE ART: Big cream paw print with crisp espresso heart!
@@ -1236,22 +1259,30 @@ def draw_cup_and_latte_art(canvas: Image.Image) -> None:
         for tx, ty, rx, ry, ang in toes:
             sad.polygon(sp(ellipse_poly(tx, ty, rx + 3, ry + 2.5, angle=ang, steps=32)), fill=rgba(FOAM_WARM, 190))
 
-        composite(t, blur_region(soft_art, 3.0))
+        composite_blurred(t, soft_art, 3.0)
 
-        # Crisp microfoam paw pad + 4 toes
-        td.polygon(sp(pad_pts), fill=rgba(FOAM, 255))
+        # Crisp microfoam paw pad + 4 toes with subtle glossy foam dome highlights
+        td.polygon(sp(pad_pts), fill=(255, 251, 240, 255))
+        td.polygon(
+            sp(ellipse_poly(art_cx - 34, art_cy + 10, 22, 13, angle=-0.2, steps=24)),
+            fill=(255, 255, 255, 175),
+        )
+        td.polygon(
+            sp(ellipse_poly(art_cx + 34, art_cy + 10, 22, 13, angle=0.2, steps=24)),
+            fill=(255, 255, 255, 175),
+        )
         for tx, ty, rx, ry, ang in toes:
-            td.polygon(sp(ellipse_poly(tx, ty, rx, ry, angle=ang, steps=32)), fill=rgba(FOAM, 255))
+            td.polygon(sp(ellipse_poly(tx, ty, rx, ry, angle=ang, steps=32)), fill=(255, 251, 240, 255))
             td.polygon(
-                sp(ellipse_poly(tx - 2, ty - 2, rx * 0.62, ry * 0.56, angle=ang, steps=24)),
-                fill=(255, 255, 255, 195),
+                sp(ellipse_poly(tx - 2, ty - 2, rx * 0.64, ry * 0.58, angle=ang, steps=24)),
+                fill=(255, 255, 255, 210),
             )
 
-        # Crisp espresso-brown HEART nested cleanly in the center of the main pad
-        h_pts = heart_poly(art_cx, art_cy + 14, scale_x=27.0, scale_y=20.0, angle=0.0, steps=64)
-        td.polygon(sp(h_pts), fill=rgba(COFFEE_MID, 255))
-        h_inner = heart_poly(art_cx, art_cy + 15, scale_x=19.0, scale_y=14.0, angle=0.0, steps=48)
-        td.polygon(sp(h_inner), fill=rgba(COFFEE_DARK, 215))
+        # High-contrast espresso-brown HEART nested cleanly in the center of the main pad
+        h_pts = heart_poly(art_cx, art_cy + 14, scale_x=28.5, scale_y=21.0, angle=0.0, steps=64)
+        td.polygon(sp(h_pts), fill=(86, 44, 20, 255))
+        h_inner = heart_poly(art_cx, art_cy + 15, scale_x=20.0, scale_y=14.8, angle=0.0, steps=48)
+        td.polygon(sp(h_inner), fill=(54, 26, 12, 240))
 
         # Subtle micro-ripples tucked neatly in the espresso gap between middle toes
         rx_hit, ry_hit = 556.0, 706.0
@@ -1259,7 +1290,7 @@ def draw_cup_and_latte_art(canvas: Image.Image) -> None:
             td.ellipse(
                 sbox(rx_hit - rr_x, ry_hit - rr_y, rx_hit + rr_x, ry_hit + rr_y),
                 outline=(255, 246, 226, al),
-                width=int(s(2.0)),
+                width=sw(2.0),
             )
 
     fill_poly_clipped(canvas, cof_mask, paint_coffee)
@@ -1324,14 +1355,14 @@ def draw_left_paw(canvas: Image.Image) -> None:
         # Smooth volumetric left highlight & right shadow (softly blurred!)
         hi = new_layer()
         ImageDraw.Draw(hi, "RGBA").ellipse(sbox(122, 578, 224, 838), fill=rgba(FUR_HI, 135))
-        composite(t, blur_region(hi, 16))
+        composite_blurred(t, hi, 16)
         sh = new_layer()
         ImageDraw.Draw(sh, "RGBA").ellipse(sbox(226, 618, 356, 874), fill=rgba(FUR_MID, 145))
-        composite(t, blur_region(sh, 18))
+        composite_blurred(t, sh, 18)
         # Subtle white-cream inner cuff transition near wrist
         wrist = new_layer()
         ImageDraw.Draw(wrist, "RGBA").ellipse(sbox(238, 788, 336, 882), fill=rgba(CREAM, 140))
-        composite(t, blur_region(wrist, 12))
+        composite_blurred(t, wrist, 12)
 
     fill_poly_clipped(canvas, amask, paint_arm)
     al = new_layer()
@@ -1366,7 +1397,7 @@ def draw_left_paw(canvas: Image.Image) -> None:
             sp(ellipse_poly(324, 860, 56, 38, angle=0.12, steps=32)),
             fill=rgba(CREAM, 245),
         )
-        composite(t, blur_region(cf, 5))
+        composite_blurred(t, cf, 5)
         for crease in [
             quad_bezier((316, 818), (332, 838), (332, 864), 14),
             quad_bezier((342, 828), (354, 846), (352, 868), 14),
@@ -1417,20 +1448,20 @@ def draw_right_arm_and_pitcher(canvas: Image.Image) -> Point:
             sp([(508, 502), (766, 506), (856, 456), (846, 508), (710, 554), (508, 540)]),
             fill=rgba(FUR_HI, 128),
         )
-        composite(t, blur_region(hi, 10))
+        composite_blurred(t, hi, 10)
         sh = new_layer()
         ImageDraw.Draw(sh, "RGBA").polygon(
             sp([(508, 546), (766, 546), (898, 486), (892, 610), (508, 610)]),
             fill=rgba(FUR_MID, 148),
         )
-        composite(t, blur_region(sh, 12))
+        composite_blurred(t, sh, 12)
         # Cream Shiba underside fur stripe curving smoothly along forearm!
         uf = new_layer()
         ImageDraw.Draw(uf, "RGBA").polygon(
             sp([(522, 554), (748, 564), (848, 524), (844, 568), (734, 602), (518, 582)]),
             fill=rgba(CREAM, 200),
         )
-        composite(t, blur_region(uf, 8))
+        composite_blurred(t, uf, 8)
 
     fill_poly_clipped(canvas, amask, paint_r_arm)
     al = new_layer()
@@ -1444,7 +1475,8 @@ def draw_right_arm_and_pitcher(canvas: Image.Image) -> Point:
         rsm,
         lambda t, td: (
             td.polygon(sp(r_sleeve), fill=rgba(SHIRT, 255)),
-            td.polygon(sp([(506, 496), (546, 496), (546, 588), (506, 588)]), fill=rgba(SHIRT_SHADE, 150)),
+            td.polygon(sp([(506, 496), (546, 496), (546, 588), (506, 588)]), fill=rgba(SHIRT_SHADE, 155)),
+            stroke_open(td, [(506, 504), (506, 566)], rgba(INK_SOFT, 110), 2.4),
         ),
     )
     rsl = new_layer()
@@ -1509,7 +1541,7 @@ def draw_right_arm_and_pitcher(canvas: Image.Image) -> Point:
             sp([tp(-82, 34), tp(28, 34), tp(36, 120), tp(-80, 120)]),
             fill=rgba(STEEL_WARM, 95),
         )
-        composite(t, blur_region(wb, 10))
+        composite_blurred(t, wb, 10)
         stroke_open(td, [tp(-150, -82), tp(-84, -52)], rgba(STEEL_DEEP, 190), 3.6)
 
     fill_poly_clipped(canvas, bmask, paint_pitcher_body)
@@ -1572,10 +1604,10 @@ def draw_right_arm_and_pitcher(canvas: Image.Image) -> Point:
             sp(ellipse_poly(gp_cx - 20, gp_cy + 4, 24, 34, angle=ang + 0.1, steps=28)),
             fill=rgba(CREAM, 235),
         )
-        composite(t, blur_region(cf, 4))
+        composite_blurred(t, cf, 4)
         sh = new_layer()
         ImageDraw.Draw(sh, "RGBA").ellipse(sbox(gp_cx - 38, gp_cy + 14, gp_cx + 46, gp_cy + 62), fill=rgba(FUR_MID, 125))
-        composite(t, blur_region(sh, 8))
+        composite_blurred(t, sh, 8)
         # Crisp curled gripping fingers overlapping the handle cleanly
         for dy in (-15, 5, 25):
             p0 = rot_pt(gp_cx - 34, gp_cy + dy, gp_cx, gp_cy, ang + 0.14)
@@ -1610,22 +1642,22 @@ def draw_milk_stream(canvas: Image.Image, spout_tip: Point) -> None:
     n = len(center_pts)
     for i, (px, py) in enumerate(center_pts):
         t = i / max(1, n - 1)
-        half_w = 7.4 * (1.0 - t) + 4.8 * t - 2.0 * math.sin(t * math.pi)
+        half_w = 8.6 * (1.0 - t) + 5.8 * t - 2.1 * math.sin(t * math.pi)
         left_edge.append((px - half_w, py))
         right_edge.append((px + half_w, py))
     ribbon = left_edge + list(reversed(right_edge))
 
-    soft_shadow(canvas, ribbon, (255, 248, 230, 125), 4.0)
+    soft_shadow(canvas, ribbon, (255, 250, 236, 155), 4.2)
 
     sl = new_layer()
     sd = ImageDraw.Draw(sl, "RGBA")
-    sd.polygon(sp(ribbon), fill=rgba(FOAM, 255))
-    stroke_open(sd, center_pts, (255, 255, 255, 255), 4.6)
-    stroke_closed(sd, ribbon, rgba(INK_SOFT, 65), 1.3)
+    sd.polygon(sp(ribbon), fill=(255, 251, 240, 255))
+    stroke_open(sd, center_pts, (255, 255, 255, 255), 5.6)
+    stroke_closed(sd, ribbon, rgba(INK_SOFT, 85), 1.4)
 
     # Small glossy landing bead & subtle splash droplets
-    sd.ellipse(sbox(ex - 13, ey - 6, ex + 13, ey + 7), fill=rgba(FOAM, 255))
-    sd.ellipse(sbox(ex - 8, ey - 4, ex + 5, ey + 2), fill=(255, 255, 255, 255))
+    sd.ellipse(sbox(ex - 14, ey - 6.5, ex + 14, ey + 7.5), fill=(255, 251, 240, 255))
+    sd.ellipse(sbox(ex - 8.5, ey - 4.5, ex + 5.5, ey + 2), fill=(255, 255, 255, 255))
     for dx, dy, dr in [(-16, -9, 3.4), (15, -11, 3.0), (21, -3, 2.3), (-9, -18, 2.1)]:
         sd.ellipse(sbox(ex + dx - dr, ey + dy - dr, ex + dx + dr, ey + dy + dr), fill=rgba(FOAM, 240))
     composite(canvas, sl)
@@ -1641,7 +1673,7 @@ def draw_steam_and_atmosphere(canvas: Image.Image) -> None:
     ]
     for idx, wpts in enumerate(wisps):
         stroke_open(sd, wpts, (255, 248, 232, 82 if idx < 2 else 58), 11.0 if idx < 2 else 8.0)
-    composite(canvas, blur_region(steam, 5.5))
+    composite_blurred(canvas, steam, 5.5)
 
     motes = new_layer()
     md = ImageDraw.Draw(motes, "RGBA")
@@ -1655,20 +1687,20 @@ def draw_steam_and_atmosphere(canvas: Image.Image) -> None:
         (652, 238, 2.6, 115),
     ]:
         md.ellipse(sbox(mx - mr, my - mr, mx + mr, my + mr), fill=(255, 236, 178, ma))
-    composite(canvas, blur_region(motes, 0.9))
+    composite_blurred(canvas, motes, 0.9)
 
     # Very subtle corner vignette to frame the warm central moment
-    vig_small = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+    vig_small = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     px = vig_small.load()
-    for y in range(128):
-        ny = (y + 0.5) / 64.0 - 1.0
-        for x in range(128):
-            nx = (x + 0.5) / 64.0 - 1.0
+    for y in range(64):
+        ny = (y + 0.5) / 32.0 - 1.0
+        for x in range(64):
+            nx = (x + 0.5) / 32.0 - 1.0
             d = math.hypot(nx * 0.92, ny * 0.92)
             if d > 0.72:
                 a = int(min(92, ((d - 0.72) / 0.62) ** 1.6 * 95))
                 px[x, y] = (14, 18, 20, a)
-    vig = vig_small.resize((CW, CW), Image.BICUBIC)
+    vig = vig_small.resize((CW, CW), RESAMPLE_BICUBIC)
     composite(canvas, vig)
 
 
@@ -1708,18 +1740,19 @@ def render() -> Image.Image:
     draw_milk_stream(canvas, spout_tip)
     draw_steam_and_atmosphere(canvas)
 
-    return canvas.convert("RGB").resize((FINAL_SIZE, FINAL_SIZE), Image.LANCZOS)
+    return canvas.convert("RGB").resize((FINAL_SIZE, FINAL_SIZE), RESAMPLE_LANCZOS)
 
 
 def main() -> None:
     img = render()
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "entry.png")
+    img.save(out_path, "PNG", compress_level=6)
     try:
-        os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, "entry.png")
-        img.save(out_path, "PNG", optimize=True)
+        os.chmod(out_path, 0o644)
     except OSError:
-        img.save("entry.png", "PNG", optimize=True)
+        pass
 
 
 if __name__ == "__main__":
